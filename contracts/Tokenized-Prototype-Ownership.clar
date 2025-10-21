@@ -17,9 +17,16 @@
 (define-constant err-garment-disposed (err u111))
 (define-constant err-invalid-condition-score (err u112))
 (define-constant err-invalid-recycling-score (err u113))
+(define-constant err-no-revenue-share (err u114))
+(define-constant err-already-claimed (err u115))
+(define-constant err-invalid-royalty-rate (err u116))
+(define-constant err-no-revenue-pool (err u117))
+(define-constant err-not-contributor (err u124))
+(define-constant err-escrow-empty (err u125))
 
 (define-data-var prototype-id-nonce uint u1)
 (define-data-var factory-count uint u0)
+(define-data-var revenue-distribution-id uint u0)
 
 (define-map factories principal
   {
@@ -45,6 +52,7 @@
 )
 
 (define-map prototype-funders {prototype-id: uint, funder: principal} uint)
+(define-map funding-escrow uint uint) ;; prototype-id => escrowed STX amount
 (define-map factory-prototypes {factory: principal, index: uint} uint)
 (define-map prototype-investors uint (list 50 principal))
 
@@ -92,6 +100,36 @@
 )
 
 (define-map prototype-lifecycle-event-count uint uint)
+
+(define-map prototype-royalty-config uint
+  {
+    creator-share-bps: uint,
+    investor-share-bps: uint,
+    platform-share-bps: uint,
+    enabled: bool
+  }
+)
+
+(define-map prototype-revenue-pool uint uint)
+
+(define-map revenue-distributions uint
+  {
+    prototype-id: uint,
+    revenue-amount: uint,
+    source: (string-ascii 50),
+    timestamp: uint,
+    distributor: principal,
+    distributed: bool
+  }
+)
+
+(define-map investor-revenue-claims {prototype-id: uint, investor: principal, distribution-id: uint} bool)
+
+(define-map creator-revenue-claimed {prototype-id: uint, distribution-id: uint} bool)
+
+(define-map investor-total-earnings principal uint)
+
+(define-map creator-total-earnings principal uint)
 
 (define-public (register-factory (name (string-ascii 50)))
   (begin
@@ -184,6 +222,16 @@
     )
     (map-set prototype-provenance-count current-id u1)
     
+    (map-set prototype-royalty-config current-id
+      {
+        creator-share-bps: u5000,
+        investor-share-bps: u4000,
+        platform-share-bps: u1000,
+        enabled: true
+      }
+    )
+    (map-set prototype-revenue-pool current-id u0)
+    
     (var-set prototype-id-nonce (+ current-id u1))
     (ok current-id)
   )
@@ -195,29 +243,27 @@
     (current-funding (get current-funding prototype-data))
     (funding-goal (get funding-goal prototype-data))
     (existing-funding (default-to u0 (map-get? prototype-funders {prototype-id: prototype-id, funder: tx-sender})))
+    (caller tx-sender)
+    (escrow-amount (default-to u0 (map-get? funding-escrow prototype-id)))
   )
     (asserts! (< stacks-block-height (get funding-deadline prototype-data)) (err u112))
     (asserts! (is-eq (get production-status prototype-data) "concept") (err u113))
     (asserts! (> amount u0) (err u114))
-    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
-    (map-set prototype-funders
-      {prototype-id: prototype-id, funder: tx-sender}
-      (+ existing-funding amount)
-    )
+    ;; Move funds from caller to contract escrow
+    (try! (as-contract (stx-transfer? amount caller tx-sender)))
+    ;; Track contributor balance and escrow amount
+    (map-set prototype-funders {prototype-id: prototype-id, funder: caller} (+ existing-funding amount))
+    (map-set funding-escrow prototype-id (+ escrow-amount amount))
     (let ((new-funding (+ current-funding amount)))
-      (map-set prototypes prototype-id
-        (merge prototype-data {current-funding: new-funding})
-      )
+      (map-set prototypes prototype-id (merge prototype-data {current-funding: new-funding}))
       (if (and (is-eq existing-funding u0) (< (len (default-to (list) (map-get? prototype-investors prototype-id))) u50))
         (map-set prototype-investors prototype-id
-          (unwrap-panic (as-max-len? (append (default-to (list) (map-get? prototype-investors prototype-id)) tx-sender) u50))
+          (unwrap-panic (as-max-len? (append (default-to (list) (map-get? prototype-investors prototype-id)) caller) u50))
         )
         true
       )
       (if (>= new-funding funding-goal)
-        (map-set prototypes prototype-id
-          (merge (unwrap-panic (map-get? prototypes prototype-id)) {production-status: "funded"})
-        )
+        (map-set prototypes prototype-id (merge (unwrap-panic (map-get? prototypes prototype-id)) {production-status: "funded"}))
         true
       )
       (ok new-funding)
@@ -235,6 +281,25 @@
     (map-set prototypes prototype-id
       (merge prototype-data {production-status: "production"})
     )
+    (ok true)
+  )
+)
+
+;; Release escrowed funds to factory once goal is met
+(define-public (release-escrow (prototype-id uint))
+  (let (
+    (prototype-data (unwrap! (map-get? prototypes prototype-id) err-prototype-not-found))
+    (factory (get factory prototype-data))
+    (goal (get funding-goal prototype-data))
+    (raised (get current-funding prototype-data))
+    (escrow-amount (default-to u0 (map-get? funding-escrow prototype-id)))
+  )
+    (asserts! (is-eq tx-sender factory) err-not-factory)
+    (asserts! (>= raised goal) err-insufficient-funding)
+    (asserts! (> escrow-amount u0) err-escrow-empty)
+    ;; Transfer escrow to factory
+    (try! (as-contract (stx-transfer? escrow-amount tx-sender factory)))
+    (map-set funding-escrow prototype-id u0)
     (ok true)
   )
 )
@@ -264,15 +329,20 @@
 (define-public (withdraw-funding (prototype-id uint))
   (let (
     (prototype-data (unwrap! (map-get? prototypes prototype-id) err-prototype-not-found))
-    (funding-amount (unwrap! (map-get? prototype-funders {prototype-id: prototype-id, funder: tx-sender}) (err u115)))
+    (caller tx-sender)
+    (funding-amount (unwrap! (map-get? prototype-funders {prototype-id: prototype-id, funder: caller}) err-not-contributor))
+    (escrow-amount (default-to u0 (map-get? funding-escrow prototype-id)))
   )
+    ;; Only refundable after deadline and if goal not met
     (asserts! (> stacks-block-height (get funding-deadline prototype-data)) (err u116))
     (asserts! (< (get current-funding prototype-data) (get funding-goal prototype-data)) (err u117))
-    (try! (as-contract (stx-transfer? funding-amount tx-sender tx-sender)))
-    (map-delete prototype-funders {prototype-id: prototype-id, funder: tx-sender})
-    (map-set prototypes prototype-id
-      (merge prototype-data {current-funding: (- (get current-funding prototype-data) funding-amount)})
-    )
+    (asserts! (> escrow-amount u0) err-escrow-empty)
+    ;; Refund contributor from contract escrow
+    (try! (as-contract (stx-transfer? funding-amount tx-sender caller)))
+    ;; Update contributor record and escrow/prototype funding
+    (map-delete prototype-funders {prototype-id: prototype-id, funder: caller})
+    (map-set funding-escrow prototype-id (- escrow-amount funding-amount))
+    (map-set prototypes prototype-id (merge prototype-data {current-funding: (- (get current-funding prototype-data) funding-amount)}))
     (ok funding-amount)
   )
 )
@@ -614,4 +684,182 @@
       total-lifecycle-events: lifecycle-event-count
     })
   )
+)
+
+(define-read-only (get-escrow-balance (prototype-id uint))
+  (ok (default-to u0 (map-get? funding-escrow prototype-id)))
+)
+
+(define-public (configure-royalties
+    (prototype-id uint)
+    (creator-share-bps uint)
+    (investor-share-bps uint)
+    (platform-share-bps uint))
+  (let (
+    (prototype-data (unwrap! (map-get? prototypes prototype-id) err-prototype-not-found))
+    (token-owner (unwrap! (nft-get-owner? prototype-nft prototype-id) err-prototype-not-found))
+  )
+    (asserts! (is-eq tx-sender token-owner) err-not-token-owner)
+    (asserts! (is-eq (+ creator-share-bps (+ investor-share-bps platform-share-bps)) u10000) err-invalid-royalty-rate)
+    (map-set prototype-royalty-config prototype-id
+      {
+        creator-share-bps: creator-share-bps,
+        investor-share-bps: investor-share-bps,
+        platform-share-bps: platform-share-bps,
+        enabled: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (deposit-revenue (prototype-id uint) (amount uint) (source (string-ascii 50)))
+  (let (
+    (prototype-data (unwrap! (map-get? prototypes prototype-id) err-prototype-not-found))
+    (current-pool (default-to u0 (map-get? prototype-revenue-pool prototype-id)))
+    (distribution-id (var-get revenue-distribution-id))
+  )
+    (asserts! (> amount u0) (err u118))
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set prototype-revenue-pool prototype-id (+ current-pool amount))
+    
+    (map-set revenue-distributions distribution-id
+      {
+        prototype-id: prototype-id,
+        revenue-amount: amount,
+        source: source,
+        timestamp: stacks-block-height,
+        distributor: tx-sender,
+        distributed: false
+      }
+    )
+    
+    (var-set revenue-distribution-id (+ distribution-id u1))
+    (ok distribution-id)
+  )
+)
+
+(define-public (claim-creator-revenue (prototype-id uint) (distribution-id uint))
+  (let (
+    (prototype-data (unwrap! (map-get? prototypes prototype-id) err-prototype-not-found))
+    (distribution (unwrap! (map-get? revenue-distributions distribution-id) (err u119)))
+    (royalty-config (unwrap! (map-get? prototype-royalty-config prototype-id) (err u120)))
+    (claim-key {prototype-id: prototype-id, distribution-id: distribution-id})
+  )
+    (asserts! (is-eq (get prototype-id distribution) prototype-id) (err u121))
+    (asserts! (is-eq tx-sender (get factory prototype-data)) err-not-factory)
+    (asserts! (get enabled royalty-config) (err u122))
+    (asserts! (is-none (map-get? creator-revenue-claimed claim-key)) err-already-claimed)
+    
+    (let (
+      (creator-share (/ (* (get revenue-amount distribution) (get creator-share-bps royalty-config)) u10000))
+      (current-earnings (default-to u0 (map-get? creator-total-earnings tx-sender)))
+    )
+      (try! (as-contract (stx-transfer? creator-share tx-sender tx-sender)))
+      (map-set creator-revenue-claimed claim-key true)
+      (map-set creator-total-earnings tx-sender (+ current-earnings creator-share))
+      (ok creator-share)
+    )
+  )
+)
+
+(define-public (claim-investor-revenue (prototype-id uint) (distribution-id uint))
+  (let (
+    (prototype-data (unwrap! (map-get? prototypes prototype-id) err-prototype-not-found))
+    (distribution (unwrap! (map-get? revenue-distributions distribution-id) (err u119)))
+    (royalty-config (unwrap! (map-get? prototype-royalty-config prototype-id) (err u120)))
+    (investor-funding (unwrap! (map-get? prototype-funders {prototype-id: prototype-id, funder: tx-sender}) err-no-revenue-share))
+    (claim-key {prototype-id: prototype-id, investor: tx-sender, distribution-id: distribution-id})
+  )
+    (asserts! (is-eq (get prototype-id distribution) prototype-id) (err u121))
+    (asserts! (get enabled royalty-config) (err u122))
+    (asserts! (is-none (map-get? investor-revenue-claims claim-key)) err-already-claimed)
+    
+    (let (
+      (total-investor-share (/ (* (get revenue-amount distribution) (get investor-share-bps royalty-config)) u10000))
+      (investor-portion (/ (* total-investor-share investor-funding) (get current-funding prototype-data)))
+      (current-earnings (default-to u0 (map-get? investor-total-earnings tx-sender)))
+    )
+      (asserts! (> investor-portion u0) err-no-revenue-share)
+      (try! (as-contract (stx-transfer? investor-portion tx-sender tx-sender)))
+      (map-set investor-revenue-claims claim-key true)
+      (map-set investor-total-earnings tx-sender (+ current-earnings investor-portion))
+      (ok investor-portion)
+    )
+  )
+)
+
+(define-public (withdraw-platform-revenue (prototype-id uint) (distribution-id uint))
+  (let (
+    (distribution (unwrap! (map-get? revenue-distributions distribution-id) (err u119)))
+    (royalty-config (unwrap! (map-get? prototype-royalty-config prototype-id) (err u120)))
+  )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-eq (get prototype-id distribution) prototype-id) (err u121))
+    (asserts! (not (get distributed distribution)) (err u123))
+    
+    (let (
+      (platform-share (/ (* (get revenue-amount distribution) (get platform-share-bps royalty-config)) u10000))
+    )
+      (try! (as-contract (stx-transfer? platform-share tx-sender contract-owner)))
+      (map-set revenue-distributions distribution-id
+        (merge distribution {distributed: true})
+      )
+      (ok platform-share)
+    )
+  )
+)
+
+(define-read-only (get-royalty-config (prototype-id uint))
+  (ok (map-get? prototype-royalty-config prototype-id))
+)
+
+(define-read-only (get-revenue-pool (prototype-id uint))
+  (ok (default-to u0 (map-get? prototype-revenue-pool prototype-id)))
+)
+
+(define-read-only (get-revenue-distribution (distribution-id uint))
+  (ok (map-get? revenue-distributions distribution-id))
+)
+
+(define-read-only (calculate-investor-share (prototype-id uint) (distribution-id uint) (investor principal))
+  (match (map-get? prototypes prototype-id)
+    prototype-data
+    (match (map-get? revenue-distributions distribution-id)
+      distribution
+      (match (map-get? prototype-royalty-config prototype-id)
+        royalty-config
+        (match (map-get? prototype-funders {prototype-id: prototype-id, funder: investor})
+          investor-funding
+          (let (
+            (total-investor-share (/ (* (get revenue-amount distribution) (get investor-share-bps royalty-config)) u10000))
+            (investor-portion (/ (* total-investor-share investor-funding) (get current-funding prototype-data)))
+          )
+            (ok investor-portion)
+          )
+          (ok u0)
+        )
+        (err err-prototype-not-found)
+      )
+      (err err-prototype-not-found)
+    )
+    (err err-prototype-not-found)
+  )
+)
+
+(define-read-only (get-investor-total-earnings (investor principal))
+  (ok (default-to u0 (map-get? investor-total-earnings investor)))
+)
+
+(define-read-only (get-creator-total-earnings (creator principal))
+  (ok (default-to u0 (map-get? creator-total-earnings creator)))
+)
+
+(define-read-only (has-claimed-creator-revenue (prototype-id uint) (distribution-id uint))
+  (ok (is-some (map-get? creator-revenue-claimed {prototype-id: prototype-id, distribution-id: distribution-id})))
+)
+
+(define-read-only (has-claimed-investor-revenue (prototype-id uint) (investor principal) (distribution-id uint))
+  (ok (is-some (map-get? investor-revenue-claims {prototype-id: prototype-id, investor: investor, distribution-id: distribution-id})))
 )
